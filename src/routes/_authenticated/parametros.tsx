@@ -1,3 +1,4 @@
+import { IV_COMPRA, IV_VENDA, JANELA_VENDA_DU, MIN_DIAS_IV, UNIVERSO_LIQUIDO } from "@/lib/metodo";
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
@@ -37,8 +38,8 @@ function ParametrosPage() {
       return { userId: u.user!.id, p: data };
     },
   });
-  const [v, setV] = useState({ capital: "", risco: "2", liq: "10", spread: "15", prob: "50" });
-  const [est, setEst] = useState<string[]>(Object.keys(ESTRATEGIAS));
+  const [v, setV] = useState({ capital: "", risco: "1,5", liq: "10", spread: "15", prob: "50" });
+  const [est, setEst] = useState<string[]>(Object.keys(ESTRATEGIAS).filter((k) => k !== "compra_call"));
   const [salvando, setSalvando] = useState(false);
 
   useEffect(() => {
@@ -52,7 +53,7 @@ function ParametrosPage() {
     if (!q.data) return;
     setSalvando(true);
     const { error } = await supabase.from("parametros").upsert({
-      user_id: q.data.userId, capital: num(v.capital), risco_max_pct: num(v.risco) ?? 2,
+      user_id: q.data.userId, capital: num(v.capital), risco_max_pct: num(v.risco) ?? 1.5,
       liquidez_min_negocios: Math.round(num(v.liq) ?? 10), spread_max_pct: num(v.spread) ?? 15,
       prob_lucro_min: (num(v.prob) ?? 50) / 100, estrategias_ativas: est, updated_at: new Date().toISOString(),
     });
@@ -74,11 +75,11 @@ function ParametrosPage() {
     <form onSubmit={salvar} className="max-w-2xl space-y-6">
       <h1 className="text-2xl font-semibold tracking-tight">Parâmetros</h1>
       <section className="rounded-lg border bg-card p-5 grid gap-4 sm:grid-cols-2">
-        {campo("capital", "Capital (R$)", "Usado para limitar o risco por operação")}
-        {campo("risco", "Risco máximo por operação (%)")}
+        {campo("capital", "Capital (R$)", "Limita o risco das operações de débito e confere a garantia de venda de put, lançamento coberto e collar")}
+        {campo("risco", "Risco máximo por operação de débito (%)", "O método usa 1% a 1,5% do patrimônio")}
         {campo("liq", "Liquidez mínima (negócios)")}
         {campo("spread", "Spread máximo (%)")}
-        {campo("prob", "Probabilidade de lucro mínima (%)")}
+        {campo("prob", "Probabilidade mínima na venda de prêmio (%)", "Só vale para venda de put e lançamento coberto; travas de débito são avaliadas pelo retorno/risco")}
       </section>
       <section className="rounded-lg border bg-card p-5">
         <h2 className="mb-3 text-sm font-semibold">Estratégias ativas</h2>
@@ -90,6 +91,17 @@ function ParametrosPage() {
             </label>
           ))}
         </div>
+      </section>
+      <section className="rounded-lg border bg-card p-5 text-sm space-y-2" aria-label="Regras fixas do método">
+        <h2 className="text-sm font-semibold">Regras fixas do método</h2>
+        <ul className="list-disc space-y-1 pl-5 text-muted-foreground">
+          <li>Só ativos líquidos: {UNIVERSO_LIQUIDO.join(", ")}.</li>
+          <li>Comprar opção só com IV Rank abaixo de {IV_COMPRA.rank * 100} e IV Percentil abaixo de {IV_COMPRA.percentil * 100}; vender só com IV Rank acima de {IV_VENDA.rank * 100} e IV Percentil acima de {IV_VENDA.percentil * 100}. Entre os dois, não opera.</li>
+          <li>Travas e condor de débito pagam no máximo 1/4 da distância entre os strikes (retorno/risco de 3 ou mais). Nunca trava de crédito.</li>
+          <li>Venda de prêmio com vencimento entre {JANELA_VENDA_DU.min} e {JANELA_VENDA_DU.max} dias úteis; só vencimentos mensais.</li>
+          <li>Direção da operação precisa bater com a tendência do ativo (médias 20/50/200, IFR e estocástico); tendência indefinida não opera.</li>
+          <li>Sem IV Rank/Percentil ({MIN_DIAS_IV}+ pregões), leitura técnica ou bid/ask, o sinal vira pré-sinal: score limitado e sem alerta.</li>
+        </ul>
       </section>
       <Button type="submit" disabled={salvando || q.isLoading}>{salvando ? "Salvando…" : "Salvar parâmetros"}</Button>
     </form>

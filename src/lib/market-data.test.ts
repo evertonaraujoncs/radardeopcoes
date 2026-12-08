@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseOptions, validateOptionGrid, parseOptionTickers, selectedTargets, parseYahooNews, parseYahooEvents, rankLiquidTargets, parseProviderChain } from "./market-data";
+import { parseOptions, validateOptionGrid, parseOptionTickers, selectedTargets, parseYahooNews, parseYahooEvents, rankLiquidTargets, parseProviderChain, parseGoogleNewsRss, parseBrapiDividendos } from "./market-data";
 
 describe("collection selection", () => {
   it("ranks exactly 20 registered option assets by closing price times traded quantity, not alphabetical order", () => {
@@ -70,5 +70,38 @@ describe("public option feed", () => {
     const rows = Array.from({ length: 10 }, (_, i) => [`PETRK${100 + i}`, "", "CALL", "", "", 30, 0, 0, i < 5 ? null : 1, 10, 100, i < 5 ? null : "2026-10-15"]);
     expect(validateOptionGrid(rows, "PETR4", "2026-11-20", "2026-10-20T00:00:00Z")).toHaveLength(5);
     expect(validateOptionGrid(rows, "PETR4", "2026-11-20", "now")[0]?.data_coleta).toBe("2026-10-15T03:00:00.000Z");
+  });
+});
+describe("notícias e proventos (fontes sem login)", () => {
+  const rss = `<?xml version="1.0"?><rss><channel>
+    <item><title>Petrobras (PETR4) anuncia dividendos &amp; JCP - InfoMoney</title><link>https://news.google.com/rss/articles/abc</link><pubDate>Mon, 08 Dec 2026 12:00:00 GMT</pubDate><source url="https://www.infomoney.com.br">InfoMoney</source></item>
+    <item><title><![CDATA[PETR4 sobe com petróleo - Valor]]></title><link>https://news.google.com/rss/articles/def</link><pubDate>Mon, 08 Dec 2026 10:00:00 GMT</pubDate><source url="https://valor.globo.com">Valor</source></item>
+    <item><title>Repetida</title><link>https://news.google.com/rss/articles/abc</link><pubDate>Mon, 08 Dec 2026 09:00:00 GMT</pubDate></item>
+    <item><title>Sem data</title><link>https://news.google.com/rss/articles/xyz</link></item>
+  </channel></rss>`;
+  it("lê o RSS, limpa entidades e o sufixo da fonte e descarta repetidas e sem data", () => {
+    const rows = parseGoogleNewsRss(rss, "PETR4");
+    expect(rows.map(r => r.titulo)).toEqual(["Petrobras (PETR4) anuncia dividendos & JCP", "PETR4 sobe com petróleo"]);
+    expect(rows[0]).toMatchObject({ ticker: "PETR4", fonte: "Google Notícias · InfoMoney", publicado_em: "2026-12-08T12:00:00.000Z", sentimento: null });
+  });
+  it("devolve vazio para resposta que não é RSS", () => {
+    expect(parseGoogleNewsRss("<html>erro</html>", "PETR4")).toEqual([]);
+  });
+  it("lê proventos da brapi e cria evento só para data-com futura", () => {
+    const payload = { results: [{ dividendsData: { cashDividends: [
+      { lastDatePrior: "2026-12-20T00:00:00.000Z", paymentDate: "2027-01-15T00:00:00.000Z", rate: 0.5, label: "JCP" },
+      { lastDatePrior: "2026-03-17T00:00:00.000Z", paymentDate: "2026-04-01T00:00:00.000Z", rate: 1.25, label: "DIVIDENDO" },
+      { lastDatePrior: "2020-01-10T00:00:00.000Z", paymentDate: null, rate: 9, label: "DIVIDENDO" },
+    ] } }] };
+    const { dividendos, eventos } = parseBrapiDividendos(payload, "PETR4", "2026-12-08");
+    expect(dividendos).toEqual([
+      { ticker: "PETR4", data_com: "2026-12-20", data_pagamento: "2027-01-15", tipo: "jcp", valor: 0.5 },
+      { ticker: "PETR4", data_com: "2026-03-17", data_pagamento: "2026-04-01", tipo: "dividendo", valor: 1.25 },
+    ]);
+    expect(eventos).toHaveLength(1);
+    expect(eventos[0]).toMatchObject({ ticker: "PETR4", tipo: "data_com", data: "2026-12-20" });
+  });
+  it("sem dados de proventos não gera linhas", () => {
+    expect(parseBrapiDividendos({ results: [{}] }, "PETR4", "2026-12-08")).toEqual({ dividendos: [], eventos: [] });
   });
 });

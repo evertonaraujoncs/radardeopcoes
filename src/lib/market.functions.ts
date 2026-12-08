@@ -5,9 +5,11 @@ import { exigirAdmin } from "./admin";
 import { liquidarVencidos } from "./settlement";
 import { apagarSinaisInvalidos } from "./signal-maintenance";
 import { alinharCotacoes } from "./alinhamento";
-import { parseProviderChain, parseOptionTickers, parseYahooNews, parseYahooEvents, rankLiquidTargets } from "./market-data";
+import { parseProviderChain, parseOptionTickers, parseYahooNews, parseGoogleNewsRss, parseBrapiDividendos, rankLiquidTargets } from "./market-data";
 import { providerBlocked, retryAfterSeconds, readSchedule, canRecalculateSignals } from "./collection-policy";
-import { gerarSinais, calcularAlertas, ivRankSerie, selecionarIvRank, num, PARAMS_PADRAO, ESTRATEGIAS, type Ctx, type LinhaGrade, type Params, type EstrategiaKey } from "./signal-engine";
+import { analisarTecnica, candlesDe } from "./tecnica";
+import { hvMetricas } from "./hv";
+import { gerarSinais, calcularAlertas, ivMetricas, ivRankSerie, selecionarIvRank, num, PARAMS_PADRAO, ESTRATEGIAS, type Ctx, type LinhaGrade, type Params, type EstrategiaKey } from "./signal-engine";
 
 const DEFASAGEM_DIAS = 4;
 
@@ -35,7 +37,7 @@ async function rodarMotor(db: any, userDb: any, ticker: string) {
   const hoje = new Date(`${hojeStr}T00:00:00Z`);
   const desde = new Date(hoje.getTime() - DEFASAGEM_DIAS * 86400000).toISOString();
   const [ativo, grade, par, fund, divs, evs, news, hist, cdi] = await Promise.all([
-    db.from("ativos").select("preco,historico_precos,iv_rank_1y,iv_atualizado_em").eq("ticker", ticker).maybeSingle(),
+    db.from("ativos").select("preco,historico_precos,iv_rank_1y,iv_percentil_1y,iv_atualizado_em").eq("ticker", ticker).maybeSingle(),
     db.from("opcoes_grade").select("ticker,tipo,strike,vencimento,bid,ask,ultimo,negocios,iv,delta,data_coleta").eq("ativo_base", ticker).gte("data_coleta", desde).order("data_coleta", { ascending: false }).limit(5000),
     userDb.from("parametros").select("*").order("updated_at", { ascending: false }).limit(1),
     db.from("fundamentos").select("dy,valuation_score").eq("ticker", ticker).order("data", { ascending: false }).limit(1),
@@ -64,14 +66,23 @@ async function rodarMotor(db: any, userDb: any, ticker: string) {
   }
   const dy = num(fund.data?.[0]?.dy);
   const sents = ((news.data ?? []) as { sentimento: unknown }[]).map(n => num(n.sentimento)).filter((x): x is number => x !== null);
-  const iv = selecionarIvRank(ativo.data, ivRankSerie(hist.data ?? []));
+  // Leitura técnica e volatilidade (método): IV das opções (60+ pregões) > HV do ativo (estimativa).
+  const candles = candlesDe(ativo.data?.historico_precos);
+  const tecnica = analisarTecnica(candles);
+  const ivReal = ivMetricas(hist.data ?? []);
+  const hv = hvMetricas(candles);
+  const iv = selecionarIvRank(ativo.data, ivReal?.rank ?? null);
+  let ivr: number | null = null, ivp: number | null = null, ivFonte: "oplab" | "iv" | "hv" | null = null;
+  if (iv.fonte === "oplab") { ivr = iv.rank; ivp = num(ativo.data?.iv_percentil_1y); ivFonte = "oplab"; }
+  else if (ivReal) { ivr = ivReal.rank; ivp = ivReal.percentil; ivFonte = "iv"; }
+  else if (hv) { ivr = hv.rank; ivp = hv.percentil; ivFonte = "hv"; }
   const ctx: Ctx = {
     q: dy === null ? 0 : dy > 1 ? dy / 100 : dy,
     valuation_score: num(fund.data?.[0]?.valuation_score),
     sentimento: sents.length ? sents.reduce((a, b) => a + b, 0) / sents.length : null,
     datas_com: ((divs.data ?? []) as { data_com: string }[]).map(d => new Date(`${d.data_com}T00:00:00Z`)),
     datas_balanco: ((evs.data ?? []) as { data: string; tipo: string }[]).filter(e => ["balanco", "resultados"].includes(e.tipo)).map(e => new Date(`${e.data}T00:00:00Z`)),
-    ivr: iv.rank,
+    ivr, ivp, ivFonte, tecnica,
   };
   const r = Math.log(1 + cdi.cdi);
   const sinais = await gerarSinais(ticker, S0, alinh.linhas, ctx, params, hojeRef, r);
@@ -80,7 +91,7 @@ async function rodarMotor(db: any, userDb: any, ticker: string) {
     sinal.motivos.push(`Cotações do pregão de ${diaRef}/${mesRef}, com o fechamento do ativo no mesmo dia`);
     if (alinh.pregoesDefasagem > 1) sinal.riscos.push("cotacao_defasada");
   }
-  if (iv.fonte === "oplab") for (const sinal of sinais) sinal.motivos.push("IV Rank de um ano fornecido pela OpLab");
+  if (ivFonte === "oplab") for (const sinal of sinais) sinal.motivos.push("IV Rank de um ano fornecido pela OpLab");
 
   const agora = new Date().toISOString();
   const ex = await db.from("sinais").select("id,chave,score,ticker,estrategia").eq("status", "ativo").eq("ticker", ticker).gte("vencimento", hojeStr);
@@ -90,7 +101,7 @@ async function rodarMotor(db: any, userDb: any, ticker: string) {
   const { alertas, remover } = calcularAlertas(existentes, novos);
   const ids = new Map<string, number>([...existentes].map(([k, e]) => [k, e.id]));
   if (sinais.length) {
-    const rows = sinais.map(s => ({ chave: s.chave, ticker: s.ticker, estrategia: s.estrategia, vencimento: s.vencimento, pernas: s.pernas, dias_vencimento: s.dias_vencimento, preco_ativo: s.preco_ativo, credito_debito: s.credito_debito, lucro_max: s.lucro_max, perda_max: s.perda_max, breakevens: s.breakevens, prob_lucro: s.prob_lucro, valor_esperado: s.valor_esperado, retorno_sobre_risco: s.retorno_sobre_risco, iv_rank: s.iv_rank, score: s.score, fatores: s.fatores, gregas: s.gregas, curva_payoff: s.curva_payoff, motivos: s.motivos, riscos: s.riscos, status: "ativo", atualizado_em: agora }));
+    const rows = sinais.map(s => ({ chave: s.chave, ticker: s.ticker, estrategia: s.estrategia, vencimento: s.vencimento, pernas: s.pernas, dias_vencimento: s.dias_vencimento, preco_ativo: s.preco_ativo, credito_debito: s.credito_debito, lucro_max: s.lucro_max, perda_max: s.perda_max, breakevens: s.breakevens, prob_lucro: s.prob_lucro, valor_esperado: s.valor_esperado, retorno_sobre_risco: s.retorno_sobre_risco, iv_rank: s.iv_rank, score: s.score, fatores: s.fatores, gregas: s.gregas, curva_payoff: s.curva_payoff, motivos: s.motivos, riscos: s.riscos, plano: s.plano ?? null, status: "ativo", atualizado_em: agora }));
     const up = await db.from("sinais").upsert(rows, { onConflict: "chave" }).select("id,chave");
     if (up.error) throw new Error(up.error.message);
     for (const row of up.data ?? []) ids.set(row.chave, row.id);
@@ -105,7 +116,7 @@ async function rodarMotor(db: any, userDb: any, ticker: string) {
     const a = await db.from("alertas").insert(novosAlertas);
     if (a.error) throw new Error(a.error.message);
   }
-  return { sinais: sinais.length, removidos, alertas: novosAlertas.length, cdi: cdi.cdi, cdiEstimado: cdi.estimado, semBidAsk: sinais.some(s => s.riscos.includes("preco_sem_bid_ask")), ivFonte: iv.fonte };
+  return { sinais: sinais.length, removidos, alertas: novosAlertas.length, cdi: cdi.cdi, cdiEstimado: cdi.estimado, semBidAsk: sinais.some(s => s.riscos.includes("preco_sem_bid_ask")), ivFonte: ivFonte ?? iv.fonte };
 }
 
 async function optionCatalog() {
@@ -197,19 +208,7 @@ export const collectMarket = createServerFn({ method: "POST" })
       if (!response.ok) throw new Error(`Fonte retornou HTTP ${response.status}`);
       return response.json();
     };
-    let viaOplabPrecos = false, viaOplabOpcoes = false;
-    const oplabToken = process.env["OPLAB_ACCESS_TOKEN"];
-    if (oplabToken) {
-      const { coletarOplab } = await import("./oplab-collect.server");
-      try {
-        const collected = await coletarOplab(db, ticker, oplabToken, !!data.optionsOnly);
-        viaOplabPrecos = collected.precos; viaOplabOpcoes = collected.opcoes;
-        historyCount = collected.historyCount; optionsCount = collected.optionsCount;
-        warnings.push(...collected.warnings);
-        blocked = collected.blocked; retrySeconds = collected.retrySeconds;
-      } catch { warnings.push("OpLab: falha na coleta; usando Yahoo/Opções.net."); }
-    } else warnings.push("OpLab não configurada; usando Yahoo/Opções.net.");
-    try { if (!data.optionsOnly && !viaOplabPrecos) {
+    try { if (!data.optionsOnly) {
       const url = `https://query1.finance.yahoo.com/v8/finance/chart/${ticker}.SA?range=1y&interval=1d`;
       const payload = await json(url);
       const result = payload.chart?.result?.[0];
@@ -221,8 +220,7 @@ export const collectMarket = createServerFn({ method: "POST" })
       historyCount = history.length;
     }
     } catch (error) { warnings.push(`Cotações: ${error instanceof Error ? error.message : "falha na coleta"}`); }
-    if (viaOplabOpcoes) { outcome = "success"; blocked = false; }
-    else try {
+    try {
       const query = new URLSearchParams({ r0t: "LastQuotesInfo", r1t: "OptionsChain", "r1p.underlying_asset_id": ticker, "r1p.skip": "0", "r1p.load": "8", "r1p.columns_info": "true", "r1p.underlying_quotes": "true" });
       const payload = await optionsJson(`https://opcoes.net.br/api/v1?${query}`);
       const allRows = parseProviderChain(payload, ticker, now);
@@ -255,31 +253,42 @@ export const collectMarket = createServerFn({ method: "POST" })
     if (finished.error) throw new Error("Não foi possível registrar a pausa da coleta; aguarde cinco minutos antes de tentar novamente.");
     const finishData = finished.data as { until?: string; retry?: boolean; circuit?: boolean } | null;
     try { if (!data.optionsOnly) {
-      const payload = await json(`https://query1.finance.yahoo.com/v1/finance/search?q=${ticker}.SA&newsCount=20&quotesCount=0`);
-      const rows = parseYahooNews(payload, ticker);
+      // Google Notícias (RSS, sem login) como fonte principal; o Yahoo só entra se o RSS vier vazio.
+      let rows: ReturnType<typeof parseGoogleNewsRss> = [];
+      try {
+        const rss = await fetch(`https://news.google.com/rss/search?q=${encodeURIComponent(`${ticker} when:14d`)}&hl=pt-BR&gl=BR&ceid=BR:pt-419`, { headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(20000) });
+        if (!rss.ok) throw new Error(`HTTP ${rss.status}`);
+        rows = parseGoogleNewsRss(await rss.text(), ticker);
+      } catch (error) { warnings.push(`Notícias Google: ${error instanceof Error ? error.message : "falha na coleta"}`); }
+      if (!rows.length) {
+        try { rows = parseYahooNews(await json(`https://query1.finance.yahoo.com/v1/finance/search?q=${ticker}.SA&newsCount=20&quotesCount=0`), ticker); }
+        catch (error) { warnings.push(`Notícias Yahoo: ${error instanceof Error ? error.message : "falha na coleta"}`); }
+      }
       const existing = await db.from("noticias").select("url").eq("ticker", ticker);
       if (existing.error) throw existing.error;
       const urls = new Set(existing.data.map(row => row.url));
       const fresh = rows.filter(row => { if (urls.has(row.url)) return false; urls.add(row.url); return true; });
       if (fresh.length) { const saved = await db.from("noticias").insert(fresh); if (saved.error) throw saved.error; }
       newsCount = fresh.length;
-      if (!rows.length) warnings.push("Notícias: Yahoo não retornou notícias vinculadas a este ticker; cobertura não confirmada.");
+      if (!rows.length) warnings.push("Notícias: nenhuma fonte retornou notícias para este ticker nos últimos 14 dias.");
     }
-    } catch (error) { warnings.push(`Notícias Yahoo: ${error instanceof Error ? error.message : "falha na coleta"}`); }
+    } catch (error) { warnings.push(`Notícias: ${error instanceof Error ? error.message : "falha na coleta"}`); }
     try { if (!data.optionsOnly) {
-      const payload = await json(`https://query2.finance.yahoo.com/v10/finance/quoteSummary/${ticker}.SA?modules=calendarEvents`);
-      const calendar = payload.quoteSummary?.result?.[0]?.calendarEvents;
-      if (!calendar) throw new Error("Calendário não disponibilizado pela fonte");
-      const rows = parseYahooEvents(calendar, ticker);
+      // Proventos e data-com pela brapi.dev (BRAPI_TOKEN opcional; sem ele, só alguns tickers respondem).
+      const brapiToken = process.env["BRAPI_TOKEN"];
+      const hojeBr = new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+      const payload = await json(`https://brapi.dev/api/quote/${ticker}?dividends=true${brapiToken ? `&token=${encodeURIComponent(brapiToken)}` : ""}`);
+      const { dividendos, eventos } = parseBrapiDividendos(payload, ticker, hojeBr);
+      if (dividendos.length) { const saved = await db.from("dividendos").upsert(dividendos, { onConflict: "ticker,data_com,tipo" }); if (saved.error) throw saved.error; }
       const existing = await db.from("eventos").select("data,tipo").eq("ticker", ticker);
       if (existing.error) throw existing.error;
       const keys = new Set(existing.data.map(row => `${row.data}:${row.tipo}`));
-      const fresh = rows.filter(row => { const key = `${row.data}:${row.tipo}`; if (keys.has(key)) return false; keys.add(key); return true; });
+      const fresh = eventos.filter(row => { const key = `${row.data}:${row.tipo}`; if (keys.has(key)) return false; keys.add(key); return true; });
       if (fresh.length) { const saved = await db.from("eventos").insert(fresh); if (saved.error) throw saved.error; }
       eventsCount = fresh.length;
-      if (!rows.length) warnings.push("Eventos: Yahoo não retornou datas; cobertura não confirmada.");
+      if (!dividendos.length) warnings.push("Eventos: a brapi.dev não retornou proventos para este ticker (alguns tickers exigem BRAPI_TOKEN). Datas de balanço não são coletadas por fonte pública.");
     }
-    } catch (error) { warnings.push(`Eventos Yahoo: ${error instanceof Error ? error.message : "falha na coleta"}`); }
+    } catch (error) { warnings.push(`Eventos (proventos): ${error instanceof Error ? error.message : "falha na coleta"}`); }
     let signalsCount = 0;
     let motorNota = "";
     let liquidadosNota = "";
@@ -303,7 +312,7 @@ export const collectMarket = createServerFn({ method: "POST" })
       const c = await atualizarCarteira(db, ticker);
       carteiraNota = ` Carteira: ${c.atualizadas} operação(ões) atualizada(s)${c.parciais ? `, ${c.parciais} com cotação incompleta preservada` : ""}.`;
     } catch (error) { warnings.push(`Carteira: ${error instanceof Error ? error.message : "falha na atualização"}`); }
-    const notes = `${liquidadosNota}${motorNota}${carteiraNota} ${viaOplabPrecos ? "OpLab" : "Yahoo Finance"}: ${historyCount} pregões (até 1 ano); Yahoo: ${newsCount} notícias e ${eventsCount} eventos novos; ${viaOplabOpcoes ? "OpLab" : "opcoes.net.br"}: ${optionsCount} cotações salvas, até 3 vencimentos. ${warnings.join("; ")}`;
+    const notes = `${liquidadosNota}${motorNota}${carteiraNota} Yahoo Finance: ${historyCount} pregões (até 1 ano); ${newsCount} notícias e ${eventsCount} eventos novos; opcoes.net.br: ${optionsCount} cotações salvas, até 3 vencimentos. ${warnings.join("; ")}`;
     const { error } = await db.from("scraper_status").insert({ ativo: ticker, executado_em: now, linhas: historyCount + optionsCount + newsCount + eventsCount, status: warnings.length ? "AVISO" : "OK", notas: notes });
     if (error) throw new Error("Não foi possível registrar o resultado da coleta.");
     return { ticker, signalsCount, historyCount, optionsCount, newsCount, eventsCount, warnings, notes, schedule, retry: finishData?.retry ?? false, circuit: finishData?.circuit ?? false, nextAt: finishData?.until };

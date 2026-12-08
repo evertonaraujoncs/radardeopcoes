@@ -39,6 +39,7 @@ const sinalSchema = z.object({
   fatores: z.unknown().optional(),
   motivos: z.unknown().optional(),
   riscos: z.unknown().optional(),
+  plano: z.unknown().optional(),
   atualizado_em: z.string().optional(),
 });
 

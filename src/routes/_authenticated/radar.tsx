@@ -5,7 +5,7 @@ import { RefreshCw, Search } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import type { Tables } from "@/integrations/supabase/types";
 import {
-  asArr, corValor, desatualizado, ESTRATEGIAS, fmtBRL, fmtDate, fmtNum, fmtPct, haQuanto, nomeEstrategia, type Perna,
+  ehPreSinal, asArr, corValor, desatualizado, ESTRATEGIAS, fmtBRL, fmtDate, fmtNum, fmtPct, haQuanto, nomeEstrategia, type Perna,
 } from "@/lib/format";
 import { useAgora } from "@/hooks/use-agora";
 import { Pernas } from "@/components/radar/Pernas";
@@ -163,7 +163,7 @@ function SinalCard({ s, novo, agora }: { s: Sinal; novo: boolean; agora: number 
         <div className="flex items-start gap-3">
           <ScoreBadge score={s.score} apagado={velho} />
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2"><span className="num text-lg font-semibold">{s.ticker}</span>{destaque && <Tag tone="warn">NOVO</Tag>}{velho && <Tag tone="warn">desatualizado</Tag>}</div>
+            <div className="flex items-center gap-2"><span className="num text-lg font-semibold">{s.ticker}</span>{destaque && <Tag tone="warn">NOVO</Tag>}{velho && <Tag tone="warn">desatualizado</Tag>}{ehPreSinal(s.riscos) && <Tag tone="warn">não validado</Tag>}</div>
             <p className="text-sm text-muted-foreground truncate">{nomeEstrategia(s.estrategia)} · venc. {fmtDate(s.vencimento)}{s.dias_vencimento != null && ` (${s.dias_vencimento}d)`}</p>
           </div>
         </div>

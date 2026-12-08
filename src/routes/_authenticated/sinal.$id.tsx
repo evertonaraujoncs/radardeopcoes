@@ -6,10 +6,10 @@ import {
 } from "recharts";
 import { supabase } from "@/integrations/supabase/client";
 import {
-  asArr, corValor, desatualizado, FATORES, fmtBRL, fmtDate, fmtDateTime, fmtNum, fmtPct, haQuanto, nomeEstrategia, type Perna,
-} from "@/lib/format";
+  asArr, corValor, desatualizado, FATORES, fmtBRL, fmtDate, fmtDateTime, fmtNum, fmtPct, haQuanto, nomeEstrategia, type Perna, ehPreSinal } from "@/lib/format";
 import { Pernas } from "@/components/radar/Pernas";
 import { MotivosRiscos, ScoreBadge, Tag } from "@/components/radar/Tags";
+import { PlanoCard } from "@/components/radar/PlanoCard";
 import { Noticias } from "@/components/radar/Noticias";
 import { curvaPayoff, normalizarPernas } from "@/lib/payoff";
 
@@ -128,6 +128,7 @@ function SinalPage() {
             <span className="text-xl">{estrategia}</span>
             {s.status === "encerrado" && <Tag tone="loss">encerrado</Tag>}
             {velho && <Tag tone="warn">desatualizado</Tag>}
+            {ehPreSinal(s.riscos) && <Tag tone="warn">não validado</Tag>}
           </div>
           <p className="text-sm text-muted-foreground">Vencimento {fmtDate(s.vencimento)} · ativo a {fmtBRL(s.preco_ativo)} · atualizado {haQuanto(s.atualizado_em)}</p>
         </div>
@@ -170,6 +171,13 @@ function SinalPage() {
           <MotivosRiscos motivos={s.motivos} riscos={s.riscos} />
         </section>
       </div>
+
+      {ehPreSinal(s.riscos) && (
+        <div role="note" className="rounded-lg border border-dashed px-4 py-3 text-sm text-muted-foreground">
+          Pré-sinal: o método ainda não conseguiu validar tudo (IV Rank/Percentil com 60+ pregões, leitura técnica do ativo e book com bid/ask). Ele aparece para acompanhamento, com score limitado e sem alerta, e não deve ser operado antes da validação.
+        </div>
+      )}
+      <PlanoCard plano={s.plano} />
 
       <div className="grid gap-4 lg:grid-cols-3">
         <section className="lg:col-span-2 rounded-lg border bg-card p-4">

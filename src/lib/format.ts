@@ -33,13 +33,19 @@ export const ESTRATEGIAS: Record<string, string> = {
   compra_call: "Compra de call a seco",
   venda_put: "Venda de put garantida",
   lancamento_coberto: "Lançamento coberto",
-  collar: "Collar",
+  collar: "Collar de alta",
+  collar_baixa: "Collar de baixa",
+  condor_call: "Condor de calls",
   trava_alta_put: "Trava de alta com puts",
   trava_baixa_call: "Trava de baixa com calls",
   trava_alta_call: "Trava de alta com calls",
   trava_baixa_put: "Trava de baixa com puts",
   iron_condor: "Iron condor",
 };
+/** Pendências que mantêm o sinal como pré-sinal (score limitado, sem alerta). Espelha PENDENCIAS do motor. */
+const PENDENCIAS_PRE_SINAL = ["iv_sem_historico", "tecnica_indisponivel", "preco_sem_bid_ask"];
+export const ehPreSinal = (riscos: unknown): boolean =>
+  Array.isArray(riscos) && riscos.some((r) => typeof r === "string" && PENDENCIAS_PRE_SINAL.includes(r));
 export const nomeEstrategia = (k: string) => ESTRATEGIAS[k] ?? k.replace(/_/g, " ");
 
 export const RISCOS: Record<string, string> = {
