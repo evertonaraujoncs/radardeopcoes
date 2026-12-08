@@ -42,6 +42,56 @@ export function parseYahooEvents(calendar: unknown, ticker: string) {
   return entries.flatMap(entry => typeof entry.date === "number" && Number.isFinite(entry.date) && entry.date > 0 ? [{ ticker, tipo: entry.tipo, descricao: entry.descricao, data: new Date(entry.date * 1000).toISOString().slice(0, 10) }] : []);
 }
 
+const ENTIDADES: Record<string, string> = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&apos;": "'", "&nbsp;": " " };
+function limparXml(texto: string) {
+  return texto.replace(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/, "$1").replace(/&(amp|lt|gt|quot|apos|nbsp|#39);/g, (m) => ENTIDADES[m] ?? m).trim();
+}
+function tagXml(bloco: string, tag: string) {
+  const m = bloco.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`));
+  return m ? limparXml(m[1]!) : "";
+}
+
+/** Notícias do Google News (RSS público, em português) para o ticker; sem chave nem login. */
+export function parseGoogleNewsRss(xml: string, ticker: string, limite = 15) {
+  if (typeof xml !== "string" || !xml.includes("<item")) return [];
+  const itens = xml.split("<item>").slice(1).map(b => b.split("</item>")[0] ?? "");
+  const vistos = new Set<string>();
+  return itens.flatMap(bloco => {
+    const url = tagXml(bloco, "link");
+    const publicado = Date.parse(tagXml(bloco, "pubDate"));
+    const fonte = tagXml(bloco, "source");
+    let titulo = tagXml(bloco, "title");
+    if (fonte && titulo.endsWith(` - ${fonte}`)) titulo = titulo.slice(0, -(fonte.length + 3)).trim();
+    if (!titulo || !url.startsWith("https://") || !Number.isFinite(publicado) || vistos.has(url)) return [];
+    vistos.add(url);
+    return [{ ticker, titulo, url, fonte: `Google Notícias · ${fonte || "fonte não informada"}`, publicado_em: new Date(publicado).toISOString(), sentimento: null }];
+  }).slice(0, limite);
+}
+
+/** Proventos da brapi.dev (data-com, pagamento, valor) e eventos de data-com futura. */
+export function parseBrapiDividendos(payload: unknown, ticker: string, hoje: string) {
+  const lista = (payload as { results?: { dividendsData?: { cashDividends?: unknown[] } }[] } | null)?.results?.[0]?.dividendsData?.cashDividends;
+  if (!Array.isArray(lista)) return { dividendos: [], eventos: [] };
+  const dia = (v: unknown) => (typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : null);
+  const corte = new Date(Date.parse(`${hoje}T00:00:00Z`) - 730 * 86400000).toISOString().slice(0, 10);
+  const dividendos: { ticker: string; data_com: string; data_pagamento: string | null; tipo: string; valor: number | null }[] = [];
+  for (const item of lista) {
+    const r = item as { lastDatePrior?: unknown; paymentDate?: unknown; rate?: unknown; label?: unknown } | null;
+    const dataCom = dia(r?.lastDatePrior);
+    if (!dataCom || dataCom < corte) continue;
+    const rotulo = typeof r?.label === "string" ? r.label.toLowerCase() : "";
+    const tipo = rotulo.includes("jcp") || rotulo.includes("juros") ? "jcp" : rotulo.includes("rend") ? "rendimento" : "dividendo";
+    const valor = typeof r?.rate === "number" && Number.isFinite(r.rate) ? r.rate : null;
+    if (dividendos.some(d => d.data_com === dataCom && d.tipo === tipo)) continue;
+    dividendos.push({ ticker, data_com: dataCom, data_pagamento: dia(r?.paymentDate), tipo, valor });
+  }
+  const eventos = dividendos.filter(d => d.data_com >= hoje).map(d => ({
+    ticker, tipo: "data_com", data: d.data_com,
+    descricao: `Data-com de ${d.tipo === "jcp" ? "JCP" : d.tipo}${d.valor != null ? ` (R$ ${d.valor.toFixed(4).replace(".", ",")} por ação)` : ""} · brapi.dev`,
+  }));
+  return { dividendos, eventos };
+}
+
 export function parseOptions(rows: unknown[], ticker: string, expiry: string, _collectedAt: string) {
   return rows.flatMap((row) => {
     if (!Array.isArray(row) || typeof row[0] !== "string" || !["CALL", "PUT"].includes(row[2]) || typeof row[5] !== "number" || !Number.isFinite(row[5]) || row[5] <= 0) return [];
