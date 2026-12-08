@@ -12,7 +12,8 @@
     "format": "prettier --write .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "importar:cotahist": "bun scripts/importar-cotahist.ts"
+    "importar:cotahist": "bun scripts/importar-cotahist.ts",
+    "typecheck": "tsc --noEmit"
   },
   "overrides": {
     "rolldown": "1.2.1"

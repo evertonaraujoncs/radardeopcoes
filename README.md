@@ -1,6 +1,6 @@
 # Radardeopcoes
 
-Implement exactly the screenshot and nothing else
+Radar de Opções: sinais de opções da B3 pelo método do Manual Definitivo das Opções (docs/metodo.md).
 
 This project was built with [Lovable](https://lovable.dev).
 
@@ -24,3 +24,12 @@ cd <repository-name>
 npm i
 npm run dev
 ```
+
+## Verificação
+
+```sh
+npm run typecheck
+npm test
+```
+
+Aplique as migrations de `drizzle/migrations` no Supabase em ordem; a 0012 (preservar bid/ask do COTAHIST) é idempotente.

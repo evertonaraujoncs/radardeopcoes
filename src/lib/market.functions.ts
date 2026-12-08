@@ -7,7 +7,9 @@ import { apagarSinaisInvalidos } from "./signal-maintenance";
 import { alinharCotacoes } from "./alinhamento";
 import { parseProviderChain, parseOptionTickers, parseYahooNews, parseYahooEvents, rankLiquidTargets } from "./market-data";
 import { providerBlocked, retryAfterSeconds, readSchedule, canRecalculateSignals } from "./collection-policy";
-import { gerarSinais, calcularAlertas, ivRankSerie, selecionarIvRank, num, PARAMS_PADRAO, ESTRATEGIAS, type Ctx, type LinhaGrade, type Params, type EstrategiaKey } from "./signal-engine";
+import { analisarTecnica, candlesDe } from "./tecnica";
+import { hvMetricas } from "./hv";
+import { gerarSinais, calcularAlertas, ivMetricas, ivRankSerie, selecionarIvRank, num, PARAMS_PADRAO, ESTRATEGIAS, type Ctx, type LinhaGrade, type Params, type EstrategiaKey } from "./signal-engine";
 
 const DEFASAGEM_DIAS = 4;
 
@@ -35,7 +37,7 @@ async function rodarMotor(db: any, userDb: any, ticker: string) {
   const hoje = new Date(`${hojeStr}T00:00:00Z`);
   const desde = new Date(hoje.getTime() - DEFASAGEM_DIAS * 86400000).toISOString();
   const [ativo, grade, par, fund, divs, evs, news, hist, cdi] = await Promise.all([
-    db.from("ativos").select("preco,historico_precos,iv_rank_1y,iv_atualizado_em").eq("ticker", ticker).maybeSingle(),
+    db.from("ativos").select("preco,historico_precos,iv_rank_1y,iv_percentil_1y,iv_atualizado_em").eq("ticker", ticker).maybeSingle(),
     db.from("opcoes_grade").select("ticker,tipo,strike,vencimento,bid,ask,ultimo,negocios,iv,delta,data_coleta").eq("ativo_base", ticker).gte("data_coleta", desde).order("data_coleta", { ascending: false }).limit(5000),
     userDb.from("parametros").select("*").order("updated_at", { ascending: false }).limit(1),
     db.from("fundamentos").select("dy,valuation_score").eq("ticker", ticker).order("data", { ascending: false }).limit(1),
@@ -64,14 +66,23 @@ async function rodarMotor(db: any, userDb: any, ticker: string) {
   }
   const dy = num(fund.data?.[0]?.dy);
   const sents = ((news.data ?? []) as { sentimento: unknown }[]).map(n => num(n.sentimento)).filter((x): x is number => x !== null);
-  const iv = selecionarIvRank(ativo.data, ivRankSerie(hist.data ?? []));
+  // Leitura técnica e volatilidade (método): OpLab (1 ano) > IV das opções (60+ pregões) > HV do ativo (estimativa).
+  const candles = candlesDe(ativo.data?.historico_precos);
+  const tecnica = analisarTecnica(candles);
+  const ivReal = ivMetricas(hist.data ?? []);
+  const hv = hvMetricas(candles);
+  const iv = selecionarIvRank(ativo.data, ivReal?.rank ?? null);
+  let ivr: number | null = null, ivp: number | null = null, ivFonte: "oplab" | "iv" | "hv" | null = null;
+  if (iv.fonte === "oplab") { ivr = iv.rank; ivp = num(ativo.data?.iv_percentil_1y); ivFonte = "oplab"; }
+  else if (ivReal) { ivr = ivReal.rank; ivp = ivReal.percentil; ivFonte = "iv"; }
+  else if (hv) { ivr = hv.rank; ivp = hv.percentil; ivFonte = "hv"; }
   const ctx: Ctx = {
     q: dy === null ? 0 : dy > 1 ? dy / 100 : dy,
     valuation_score: num(fund.data?.[0]?.valuation_score),
     sentimento: sents.length ? sents.reduce((a, b) => a + b, 0) / sents.length : null,
     datas_com: ((divs.data ?? []) as { data_com: string }[]).map(d => new Date(`${d.data_com}T00:00:00Z`)),
     datas_balanco: ((evs.data ?? []) as { data: string; tipo: string }[]).filter(e => ["balanco", "resultados"].includes(e.tipo)).map(e => new Date(`${e.data}T00:00:00Z`)),
-    ivr: iv.rank,
+    ivr, ivp, ivFonte, tecnica,
   };
   const r = Math.log(1 + cdi.cdi);
   const sinais = await gerarSinais(ticker, S0, alinh.linhas, ctx, params, hojeRef, r);
@@ -80,7 +91,7 @@ async function rodarMotor(db: any, userDb: any, ticker: string) {
     sinal.motivos.push(`Cotações do pregão de ${diaRef}/${mesRef}, com o fechamento do ativo no mesmo dia`);
     if (alinh.pregoesDefasagem > 1) sinal.riscos.push("cotacao_defasada");
   }
-  if (iv.fonte === "oplab") for (const sinal of sinais) sinal.motivos.push("IV Rank de um ano fornecido pela OpLab");
+  if (ivFonte === "oplab") for (const sinal of sinais) sinal.motivos.push("IV Rank de um ano fornecido pela OpLab");
 
   const agora = new Date().toISOString();
   const ex = await db.from("sinais").select("id,chave,score,ticker,estrategia").eq("status", "ativo").eq("ticker", ticker).gte("vencimento", hojeStr);
@@ -90,7 +101,7 @@ async function rodarMotor(db: any, userDb: any, ticker: string) {
   const { alertas, remover } = calcularAlertas(existentes, novos);
   const ids = new Map<string, number>([...existentes].map(([k, e]) => [k, e.id]));
   if (sinais.length) {
-    const rows = sinais.map(s => ({ chave: s.chave, ticker: s.ticker, estrategia: s.estrategia, vencimento: s.vencimento, pernas: s.pernas, dias_vencimento: s.dias_vencimento, preco_ativo: s.preco_ativo, credito_debito: s.credito_debito, lucro_max: s.lucro_max, perda_max: s.perda_max, breakevens: s.breakevens, prob_lucro: s.prob_lucro, valor_esperado: s.valor_esperado, retorno_sobre_risco: s.retorno_sobre_risco, iv_rank: s.iv_rank, score: s.score, fatores: s.fatores, gregas: s.gregas, curva_payoff: s.curva_payoff, motivos: s.motivos, riscos: s.riscos, status: "ativo", atualizado_em: agora }));
+    const rows = sinais.map(s => ({ chave: s.chave, ticker: s.ticker, estrategia: s.estrategia, vencimento: s.vencimento, pernas: s.pernas, dias_vencimento: s.dias_vencimento, preco_ativo: s.preco_ativo, credito_debito: s.credito_debito, lucro_max: s.lucro_max, perda_max: s.perda_max, breakevens: s.breakevens, prob_lucro: s.prob_lucro, valor_esperado: s.valor_esperado, retorno_sobre_risco: s.retorno_sobre_risco, iv_rank: s.iv_rank, score: s.score, fatores: s.fatores, gregas: s.gregas, curva_payoff: s.curva_payoff, motivos: s.motivos, riscos: s.riscos, plano: s.plano ?? null, status: "ativo", atualizado_em: agora }));
     const up = await db.from("sinais").upsert(rows, { onConflict: "chave" }).select("id,chave");
     if (up.error) throw new Error(up.error.message);
     for (const row of up.data ?? []) ids.set(row.chave, row.id);
@@ -105,7 +116,7 @@ async function rodarMotor(db: any, userDb: any, ticker: string) {
     const a = await db.from("alertas").insert(novosAlertas);
     if (a.error) throw new Error(a.error.message);
   }
-  return { sinais: sinais.length, removidos, alertas: novosAlertas.length, cdi: cdi.cdi, cdiEstimado: cdi.estimado, semBidAsk: sinais.some(s => s.riscos.includes("preco_sem_bid_ask")), ivFonte: iv.fonte };
+  return { sinais: sinais.length, removidos, alertas: novosAlertas.length, cdi: cdi.cdi, cdiEstimado: cdi.estimado, semBidAsk: sinais.some(s => s.riscos.includes("preco_sem_bid_ask")), ivFonte: ivFonte ?? iv.fonte };
 }
 
 async function optionCatalog() {

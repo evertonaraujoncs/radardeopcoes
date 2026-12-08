@@ -85,6 +85,13 @@
       "when": 1794770701032,
       "tag": "0011_alertas_update_admin_only",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1794857101032,
+      "tag": "0012_opcoes_grade_preservar_book",
+      "breakpoints": true
     }
   ]
 }

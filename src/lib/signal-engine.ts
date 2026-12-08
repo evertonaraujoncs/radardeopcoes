@@ -4,6 +4,12 @@
  * geração de estruturas, probabilidade de lucro, score e alertas.
  */
 
+import {
+  DISTANCIA_MAX_TRAVA, DU_MAX_COLLAR, JANELA_VENDA_DU, MIN_DIAS_IV, POP_MIN_DEBITO, REGRA_QUARTO, RISCO_MAX_DEBITO_PCT, TENDENCIA_PERMITIDA,
+  ehVencimentoMensal, gateVolatilidade, montarPlano, noUniverso, type PlanoOperacao,
+} from "./metodo";
+import type { AnaliseTecnica } from "./tecnica";
+
 export const LOTE = 100;
 export const DIAS_MIN = 15;
 export const DIAS_MAX = 60;
@@ -18,27 +24,37 @@ export const SCORE_MIN = 50;
 export const ALERTA_SCORE = 70;
 export const ALERTA_DELTA = 10;
 export const DIAS_EVENTO_PROXIMO = 5;
+/** Sinal ainda sem validação completa (IV/tendência/book): aparece como pré-sinal e nunca gera alerta. */
+export const SCORE_PRE_VALIDACAO = 59;
+export const PENDENCIAS = ["iv_sem_historico", "tecnica_indisponivel", "preco_sem_bid_ask"] as const;
 
+// Método: o retorno/risco pesa mais que a taxa de acerto; a leitura técnica do ativo entra no score.
 export const PESOS = {
-  prob_lucro: 0.30, retorno_risco: 0.25, iv_rank: 0.15,
-  liquidez: 0.10, valuation: 0.10, noticias_eventos: 0.10,
+  retorno_risco: 0.25, tecnica: 0.20, prob_lucro: 0.15, iv_rank: 0.15,
+  liquidez: 0.10, noticias_eventos: 0.10, valuation: 0.05,
 } as const;
 
 export type EstrategiaKey =
-  | "compra_call" | "venda_put" | "lancamento_coberto" | "collar"
-  | "trava_alta_put" | "trava_baixa_call" | "trava_alta_call" | "trava_baixa_put"
-  | "iron_condor";
+  | "compra_call" | "venda_put" | "lancamento_coberto" | "collar" | "collar_baixa"
+  | "trava_alta_call" | "trava_baixa_put" | "condor_call";
 
-export const ESTRATEGIAS: Record<EstrategiaKey, { nome: string; vende_premio: boolean; direcao: number; ror_ref: number; risco_modo: "cenario" | "max" }> = {
-  compra_call:        { nome: "Compra de call a seco",    vende_premio: false, direcao: 1, ror_ref: 1.0, risco_modo: "max" },
-  venda_put:          { nome: "Venda de put garantida",   vende_premio: true,  direcao: 1,  ror_ref: 0.15, risco_modo: "cenario" },
-  lancamento_coberto: { nome: "Lançamento coberto",       vende_premio: true,  direcao: 1,  ror_ref: 0.20, risco_modo: "cenario" },
-  collar:             { nome: "Collar",                   vende_premio: false, direcao: 1,  ror_ref: 0.50, risco_modo: "max" },
-  trava_alta_put:     { nome: "Trava de alta com puts",   vende_premio: true,  direcao: 1,  ror_ref: 0.40, risco_modo: "max" },
-  trava_baixa_call:   { nome: "Trava de baixa com calls", vende_premio: true,  direcao: -1, ror_ref: 0.40, risco_modo: "max" },
-  trava_alta_call:    { nome: "Trava de alta com calls",  vende_premio: false, direcao: 1,  ror_ref: 1.0,  risco_modo: "max" },
-  trava_baixa_put:    { nome: "Trava de baixa com puts",  vende_premio: false, direcao: -1, ror_ref: 1.0,  risco_modo: "max" },
-  iron_condor:        { nome: "Iron condor",              vende_premio: true,  direcao: 0,  ror_ref: 0.40, risco_modo: "max" },
+export type Perfil = "debito" | "venda" | "protecao";
+export const ESTRATEGIAS: Record<EstrategiaKey, { nome: string; vende_premio: boolean; direcao: number; ror_ref: number; risco_modo: "cenario" | "max"; perfil: Perfil }> = {
+  compra_call:        { nome: "Compra de call a seco",     vende_premio: false, direcao: 1,  ror_ref: 1.0,  risco_modo: "max",     perfil: "debito" },
+  venda_put:          { nome: "Venda de put garantida",    vende_premio: true,  direcao: 1,  ror_ref: 0.15, risco_modo: "cenario", perfil: "venda" },
+  lancamento_coberto: { nome: "Lançamento coberto",        vende_premio: true,  direcao: 1,  ror_ref: 0.20, risco_modo: "cenario", perfil: "venda" },
+  collar:             { nome: "Collar de alta",            vende_premio: false, direcao: 1,  ror_ref: 0.50, risco_modo: "max",     perfil: "protecao" },
+  collar_baixa:       { nome: "Collar de baixa",           vende_premio: false, direcao: -1, ror_ref: 0.50, risco_modo: "max",     perfil: "protecao" },
+  trava_alta_call:    { nome: "Trava de alta com calls",   vende_premio: false, direcao: 1,  ror_ref: 4.0,  risco_modo: "max",     perfil: "debito" },
+  trava_baixa_put:    { nome: "Trava de baixa com puts",   vende_premio: false, direcao: -1, ror_ref: 4.0,  risco_modo: "max",     perfil: "debito" },
+  condor_call:        { nome: "Condor de calls",           vende_premio: false, direcao: 0,  ror_ref: 8.0,  risco_modo: "max",     perfil: "debito" },
+};
+
+/** Estratégias do motor antigo, proibidas pelo método (trava de crédito). Só existem para exibir sinais históricos. */
+export const ESTRATEGIAS_LEGADAS: Record<string, string> = {
+  trava_alta_put: "Trava de alta com puts (crédito)",
+  trava_baixa_call: "Trava de baixa com calls (crédito)",
+  iron_condor: "Iron condor (crédito)",
 };
 
 export interface Params {
@@ -47,12 +63,12 @@ export interface Params {
   estrategias_ativas: EstrategiaKey[];
   liquidez_min_negocios: number;
   spread_max_pct: number;
-  prob_lucro_min: number;
+  prob_lucro_min: number; // só vale para operações de venda de prêmio
 }
 
 export const PARAMS_PADRAO: Params = {
-  capital: null, risco_max_pct: 2.0,
-  estrategias_ativas: Object.keys(ESTRATEGIAS) as EstrategiaKey[],
+  capital: null, risco_max_pct: RISCO_MAX_DEBITO_PCT,
+  estrategias_ativas: (Object.keys(ESTRATEGIAS) as EstrategiaKey[]).filter(k => k !== "compra_call"),
   liquidez_min_negocios: 10, spread_max_pct: 15.0, prob_lucro_min: 0.5,
 };
 
@@ -303,6 +319,7 @@ export function prepararOpcoes(linhas: LinhaGrade[], S0: number, hoje: Date, r: 
     if (!l.vencimento) continue;
     const venc = new Date(`${String(l.vencimento).slice(0, 10)}T00:00:00Z`);
     if (Number.isNaN(venc.getTime())) continue;
+    if (!ehVencimentoMensal(String(l.vencimento).slice(0, 10))) continue; // método: só vencimentos mensais
     const dias = Math.round((venc.getTime() - hoje.getTime()) / 86400000);
     const K = num(l.strike);
     const tipo = l.tipo;
@@ -355,42 +372,47 @@ export function* gerarEstruturas(ativo: string, S0: number, opcoes: Opcao[], ati
     lst.push(o);
     porVenc.set(o.vencimentoStr, lst);
   }
+  const largura = Math.min(LARGURA_MAX * S0, DISTANCIA_MAX_TRAVA[ativo] ?? Infinity);
   for (const [venc, lst] of [...porVenc.entries()].sort()) {
+    const du = lst[0]!.du;
     const C = lst.filter(o => o.tipo === "CALL").sort((a, b) => a.strike - b.strike);
     const P = lst.filter(o => o.tipo === "PUT").sort((a, b) => a.strike - b.strike);
     const pares = function* (L: Opcao[]) {
       for (let i = 0; i < L.length; i++) for (let j = i + 1; j < L.length; j++) {
         const x = L[i]!, y = L[j]!;
-        if (y.strike - x.strike > 0 && y.strike - x.strike <= LARGURA_MAX * S0) yield [x, y] as [Opcao, Opcao];
+        if (y.strike - x.strike > 0 && y.strike - x.strike <= largura + 1e-9) yield [x, y] as [Opcao, Opcao];
       }
     };
+    const janelaVenda = du >= JANELA_VENDA_DU.min && du <= JANELA_VENDA_DU.max;
     if (ativas.has("compra_call"))
       for (const c of C) yield ["compra_call", venc, [leg(c, 1)]];
-    if (ativas.has("venda_put"))
+    if (ativas.has("venda_put") && janelaVenda)
       for (const p of P) if (0.90 * S0 <= p.strike && p.strike <= S0) yield ["venda_put", venc, [leg(p, -1)]];
-    if (ativas.has("lancamento_coberto"))
-      for (const c of C) if (0.98 * S0 <= c.strike && c.strike <= 1.10 * S0) yield ["lancamento_coberto", venc, [acao(ativo, S0), leg(c, -1)]];
-    if (ativas.has("collar"))
-      for (const p of P) if (0.85 * S0 <= p.strike && p.strike <= 0.98 * S0)
-        for (const c of C) if (1.02 * S0 <= c.strike && c.strike <= 1.15 * S0)
+    if (ativas.has("lancamento_coberto") && janelaVenda)
+      for (const c of C) if (0.94 * S0 <= c.strike && c.strike <= 1.10 * S0) yield ["lancamento_coberto", venc, [acao(ativo, S0), leg(c, -1)]];
+    if (ativas.has("collar") && du <= DU_MAX_COLLAR)
+      for (const p of P) if (0.97 * S0 <= p.strike && p.strike <= 1.01 * S0)
+        for (const c of C) if (1.01 * S0 <= c.strike && c.strike <= 1.15 * S0)
           yield ["collar", venc, [acao(ativo, S0), leg(p, 1), leg(c, -1)]];
-    if (ativas.has("trava_alta_put"))
-      for (const [a, b] of pares(P)) if (b.strike <= 1.02 * S0) yield ["trava_alta_put", venc, [leg(b, -1), leg(a, 1)]];
-    if (ativas.has("trava_baixa_call"))
-      for (const [a, b] of pares(C)) if (a.strike >= 0.98 * S0) yield ["trava_baixa_call", venc, [leg(a, -1), leg(b, 1)]];
+    if (ativas.has("collar_baixa") && du <= DU_MAX_COLLAR)
+      for (const p of P) if (1.01 * S0 <= p.strike && p.strike <= 1.08 * S0)
+        for (const c of C) if (0.99 * S0 <= c.strike && c.strike <= 1.02 * S0)
+          yield ["collar_baixa", venc, [acao(ativo, S0), leg(p, 1), leg(c, -1)]];
     if (ativas.has("trava_alta_call"))
-      for (const [a, b] of pares(C)) if (a.strike <= 1.02 * S0 && 1.02 * S0 <= b.strike * 1.02) yield ["trava_alta_call", venc, [leg(a, 1), leg(b, -1)]];
+      // A regra de 1/4 só fecha com a trava na direção do alvo (próxima ou acima do preço), não com a trava já dentro do dinheiro.
+      for (const [a, b] of pares(C)) if (a.strike >= 0.98 * S0) yield ["trava_alta_call", venc, [leg(a, 1), leg(b, -1)]];
     if (ativas.has("trava_baixa_put"))
-      for (const [a, b] of pares(P)) if (b.strike >= 0.98 * S0) yield ["trava_baixa_put", venc, [leg(b, 1), leg(a, -1)]];
-    if (ativas.has("iron_condor")) {
-      const pv = [...pares(P)].filter(([a, b]) => b.strike <= 0.97 * S0);
-      const cv = [...pares(C)].filter(([a]) => a.strike >= 1.03 * S0);
+      for (const [a, b] of pares(P)) if (b.strike <= 1.02 * S0) yield ["trava_baixa_put", venc, [leg(b, 1), leg(a, -1)]];
+    if (ativas.has("condor_call")) {
+      // Condor de calls: compra K1, vende K2 e K3, compra K4, com os quatro strikes igualmente espaçados.
+      const porStrike = new Map(C.map(o => [o.strike.toFixed(4), o] as const));
       let n = 0;
-      for (const [pa, pb] of pv) for (const [ca, cb] of cv) {
-        if (Math.abs((pb.strike - pa.strike) - (cb.strike - ca.strike)) < 1e-9 && n < MAX_CONDORS_POR_VENC) {
-          n++;
-          yield ["iron_condor", venc, [leg(pb, -1), leg(pa, 1), leg(ca, -1), leg(cb, 1)]];
-        }
+      for (const [k1, k2] of pares(C)) {
+        const w = k2.strike - k1.strike;
+        const k3 = porStrike.get((k2.strike + w).toFixed(4)), k4 = porStrike.get((k2.strike + 2 * w).toFixed(4));
+        if (!k3 || !k4 || k1.strike < 0.98 * S0 || k4.strike > 1.15 * S0 || n >= MAX_CONDORS_POR_VENC) continue;
+        n++;
+        yield ["condor_call", venc, [leg(k1, 1), leg(k2, -1), leg(k3, -1), leg(k4, 1)]];
       }
     }
   }
@@ -406,6 +428,10 @@ export interface Ctx {
   datas_com: Date[];
   datas_balanco: Date[];
   ivr: number | null;
+  ivp?: number | null;
+  /** "oplab" = IV Rank/Percentil de 1 ano da OpLab; "iv" = IV das opções no banco (60+ pregões); "hv" = estimado pela volatilidade histórica do ativo (enquanto faltam pregões de IV). */
+  ivFonte?: "oplab" | "iv" | "hv" | null;
+  tecnica?: AnaliseTecnica | null;
 }
 
 export interface Sinal {
@@ -416,7 +442,7 @@ export interface Sinal {
   fatores: Record<string, number>; motivos: string[]; riscos: string[];
   dias_ate_evento: number | null;
   valor_esperado?: number; gregas?: Gregas; curva_payoff?: [number, number][];
-  pernas?: unknown[];
+  pernas?: unknown[]; plano?: PlanoOperacao;
   _pernas: Perna[]; _sigma: number; _T: number;
 }
 
@@ -424,15 +450,43 @@ export function avaliar(ativo: string, S0: number, estrategia: EstrategiaKey, ve
   const est = ESTRATEGIAS[estrategia];
   const an = analisarPayoff(pernas);
   if (an.perda_max === null || (an.lucro_max !== null && an.lucro_max <= 0)) return null;
-  const risco = est.risco_modo === "max" ? an.perda_max : riscoCenario(pernas, S0);
-  if (risco <= 1e-9) return null;
-  if (params.capital && risco * LOTE > params.capital * params.risco_max_pct / 100) return null;
   const opts = pernas.filter(p => p.tipo !== "ACAO");
+  const custoUn = opts.reduce((s, p) => s + p.lado * p.qtd * p.preco, 0); // > 0 = débito
+
+  // ---- regras do método por perfil ----
+  if (est.perfil === "debito" && estrategia !== "compra_call" && (an.lucro_max === null || an.lucro_max / an.perda_max < 1 / REGRA_QUARTO - 1e-9)) return null; // regra de 1/4
+  if (est.perfil === "protecao") {
+    const kPut = opts.find(p => p.tipo === "PUT")!.strike!;
+    if (custoUn > 0.0005 * S0 || S0 + custoUn >= kPut) return null; // custo zero/crédito e preço médio abaixo do strike da put
+  }
+  const risco = est.risco_modo === "max" ? an.perda_max : riscoCenario(pernas, S0);
+  if (risco <= 1e-9 && est.perfil !== "protecao") return null;
+  const garantia = estrategia === "venda_put" ? opts[0]!.strike! * LOTE : est.perfil === "debito" ? null : S0 * LOTE;
+  if (params.capital) {
+    if (est.perfil === "debito" && risco * LOTE > params.capital * params.risco_max_pct / 100) return null;
+    if (garantia !== null && garantia > params.capital) return null;
+  }
   const sigma = opts.reduce((s, p) => s + p.iv!, 0) / opts.length;
   const T = opts[0]!.T!;
   const pop = probLucro(pernas, S0, sigma, T, r, q, an.breakevens);
-  if (pop < params.prob_lucro_min) return null;
-  const ror = an.lucro_max !== null ? an.lucro_max / risco : null;
+  if (est.perfil === "venda" && pop < params.prob_lucro_min) return null;
+  if (est.perfil === "debito" && pop < POP_MIN_DEBITO) return null;
+  const ror = an.lucro_max !== null && risco > 1e-9 ? an.lucro_max / risco : null;
+
+  // ---- tendência do ativo e volatilidade: reprovam quando há dado; sem dado, viram pendência ----
+  const pend: string[] = [];
+  const pend_info: string[] = []; // avisos que não impedem a validação
+  const tec = ctx.tecnica ?? null;
+  if (tec) { if (!(TENDENCIA_PERMITIDA[estrategia] ?? []).includes(tec.tendencia)) return null; } else pend.push("tecnica_indisponivel");
+  let textoVol: string | null = null;
+  if (est.perfil !== "protecao") {
+    const g = gateVolatilidade(est.perfil === "venda" ? "venda" : "compra", ctx.ivr, ctx.ivp);
+    if (g.estado === "reprovado") return null;
+    if (g.estado === "sem_historico") pend.push("iv_sem_historico");
+    textoVol = g.estado === "sem_historico" ? g.texto : ctx.ivFonte === "hv" ? `${g.texto} (estimado pela volatilidade histórica do ativo)` : ctx.ivFonte === "oplab" ? `${g.texto} (OpLab, 1 ano)` : g.texto;
+    if (ctx.ivFonte === "hv" && g.estado !== "sem_historico") pend_info.push("iv_por_hv");
+  }
+  if (opts.some(p => p.sem_bid_ask)) pend.push("preco_sem_bid_ask");
 
   const ivr = ctx.ivr;
   const ivrC = ivr === null ? 0.5 : (est.vende_premio ? ivr : 1 - ivr);
@@ -442,6 +496,7 @@ export function avaliar(ativo: string, S0: number, estrategia: EstrategiaKey, ve
   const valC = vs === null || d === 0 ? 0.5 : clamp(d > 0 ? vs / 100 : 1 - vs / 100);
   const sent = ctx.sentimento;
   const newsC = sent === null || d === 0 ? 0.5 : clamp((sent * d + 1) / 2);
+  const tecC = !tec ? 0.5 : d === 0 ? (tec.tendencia === "lateral" ? 1 : 0.5) : clamp((d > 0 ? tec.sinais_alta.length : tec.sinais_baixa.length) / 5);
 
   const riscos: string[] = [];
   if (estrategia === "compra_call") riscos.push("perda_total_premio");
@@ -457,33 +512,42 @@ export function avaliar(ativo: string, S0: number, estrategia: EstrategiaKey, ve
       if (hoje < db && db <= venc) { riscos.push("balanco_antes_vencimento"); pen += 0.5; prox.push(Math.round((db.getTime() - hoje.getTime()) / 86400000)); break; }
     }
   }
-  if (opts.some(p => p.sem_bid_ask)) riscos.push("preco_sem_bid_ask");
+  riscos.push(...pend, ...pend_info);
   if (Math.max(...opts.map(p => p.spread_pct)) > 0.5 * params.spread_max_pct / 100) riscos.push("spread_largo");
   const ne = 0.5 * newsC + 0.5 * (1 - clamp(pen));
 
   const fatores = {
-    prob_lucro: pop,
     retorno_risco: ror === null ? 1.0 : clamp(ror / est.ror_ref),
-    iv_rank: ivrC, liquidez: liq, valuation: valC, noticias_eventos: ne,
+    tecnica: tecC, prob_lucro: pop, iv_rank: ivrC, liquidez: liq, noticias_eventos: ne, valuation: valC,
   };
-  const score = 100 * (Object.keys(PESOS) as (keyof typeof PESOS)[]).reduce((s, k) => s + PESOS[k] * fatores[k], 0);
+  let score = 100 * (Object.keys(PESOS) as (keyof typeof PESOS)[]).reduce((s, k) => s + PESOS[k] * fatores[k], 0);
+  if (pend.length) score = Math.min(score, SCORE_PRE_VALIDACAO);
 
   const motivos = [`Probabilidade de lucro estimada de ${(pop * 100).toFixed(0)}%`];
-  if (ror !== null) motivos.push(`Retorno sobre risco de ${ror.toFixed(2)}`);
-  if (ivr !== null) motivos.push(`IV Rank ${(ivr * 100).toFixed(0)}% ` + (est.vende_premio && ivr >= 0.5 ? "favorece venda de prêmio" : !est.vende_premio && ivr < 0.5 ? "favorece compra de prêmio" : "pouco favorável à estratégia"));
+  if (ror !== null) motivos.push(`Retorno sobre risco de ${ror.toFixed(2)}` + (est.perfil === "debito" && estrategia !== "compra_call" ? " (regra de 1/4 atendida)" : ""));
+  if (est.perfil === "protecao") motivos.push(`Custo líquido ${custoUn <= 0 ? "zero ou crédito" : "mínimo"} e preço médio total abaixo do strike da put`);
+  if (textoVol) motivos.push(textoVol);
+  if (tec) motivos.push(`Ativo em tendência de ${tec.tendencia}` + (d !== 0 ? ` (${d > 0 ? tec.sinais_alta.length : tec.sinais_baixa.length} de 5 sinais a favor)` : ""));
+  if (estrategia === "venda_put") {
+    const k = opts[0]!.strike!, prem = opts[0]!.preco;
+    motivos.push(`Se exercido, preço médio efetivo de R$ ${(k - prem).toFixed(2)} (${(100 * (1 - (k - prem) / S0)).toFixed(1)}% abaixo do preço atual); garantia de R$ ${(k * LOTE).toFixed(0)} por lote`);
+  }
   if (vs !== null && d !== 0) motivos.push("Valuation " + (valC >= 0.6 ? "favorável" : valC >= 0.4 ? "neutro" : "desfavorável") + " à direção");
   if (sent !== null && d !== 0) motivos.push("Notícias " + (newsC >= 0.6 ? "alinhadas" : newsC >= 0.4 ? "neutras" : "contrárias") + " à direção");
 
-  const cd = -opts.reduce((s, p) => s + p.lado * p.qtd * p.preco, 0);
+  const plano = montarPlano({
+    estrategia, perfil: est.perfil, direcao: d, venc: vencStr, tecnica: tec,
+    perdaMaxLote: an.perda_max * LOTE, lucroMaxLote: an.lucro_max === null ? null : an.lucro_max * LOTE, garantia,
+  });
   return {
     chave: "", ticker: ativo, estrategia, nome: est.nome, vencimento: vencStr,
-    dias_vencimento: opts[0]!.dias!, preco_ativo: S0, credito_debito: cd * LOTE,
+    dias_vencimento: opts[0]!.dias!, preco_ativo: S0, credito_debito: -custoUn * LOTE,
     lucro_max: an.lucro_max === null ? null : an.lucro_max * LOTE,
     perda_max: an.perda_max * LOTE,
     breakevens: an.breakevens.map(b => r2(b)),
     prob_lucro: pop, retorno_sobre_risco: ror, iv_rank: ivr, score,
     fatores: Object.fromEntries(Object.entries(fatores).map(([k, v]) => [k, Math.round(v * 1000) / 1000])),
-    motivos, riscos,
+    motivos, riscos, plano,
     dias_ate_evento: prox.length ? Math.min(...prox) : null,
     _pernas: pernas, _sigma: sigma, _T: T,
   };
@@ -513,6 +577,7 @@ export function finalizar(c: Sinal, r: number, q: number): Sinal {
   c.valor_esperado = valorEsperado(p, S0, c._sigma, c._T, r, q) * LOTE;
   c.gregas = gregasLiquidas(p);
   c.curva_payoff = curvaPayoff(p, S0);
+  if (c.plano) c.plano = limpar(c.plano);
   c.pernas = limpar(p.map(x => ({
     tipo: x.tipo, ticker: x.ticker, strike: x.strike, lado: x.lado, qtd: x.qtd,
     preco: r2(x.preco), iv: x.iv === null ? null : Math.round(x.iv * 10000) / 10000,
@@ -521,6 +586,7 @@ export function finalizar(c: Sinal, r: number, q: number): Sinal {
 }
 
 export async function gerarSinais(ativo: string, S0: number, linhas: LinhaGrade[], ctx: Ctx, params: Params, hoje: Date, r: number): Promise<Sinal[]> {
+  if (!noUniverso(ativo)) return []; // método: só ativos líquidos
   const q = ctx.q;
   const opcoes = prepararOpcoes(linhas, S0, hoje, r, q, params);
   const cands: Sinal[] = [];
@@ -538,7 +604,7 @@ export async function gerarSinais(ativo: string, S0: number, linhas: LinhaGrade[
 // --------------------------------------------------------------------------
 // IV Rank
 // --------------------------------------------------------------------------
-export function ivRankSerie(rows: { data_coleta: string; iv: number | null; delta: number | null }[]): number | null {
+function serieIvDiaria(rows: { data_coleta: string; iv: number | null; delta: number | null }[]): [string, number][] {
   const porDia = new Map<string, number[]>();
   for (const row of rows) {
     const iv = normIv(row.iv);
@@ -550,19 +616,34 @@ export function ivRankSerie(rows: { data_coleta: string; iv: number | null; delt
       porDia.set(dia, [...(porDia.get(dia) ?? []), iv]);
     }
   }
-  const serie = [...porDia.entries()].filter(([, v]) => v.length >= 3)
+  return [...porDia.entries()].filter(([, v]) => v.length >= 3)
     .map(([dia, v]) => [dia, mediana(v)] as [string, number]).sort((a, b) => a[0] < b[0] ? -1 : 1);
+}
+
+export function ivRankSerie(rows: { data_coleta: string; iv: number | null; delta: number | null }[]): number | null {
+  const serie = serieIvDiaria(rows);
   if (serie.length < 20) return null;
   const vals = serie.map(([, v]) => v);
   const lo = Math.min(...vals), hi = Math.max(...vals);
   return hi > lo ? (vals[vals.length - 1]! - lo) / (hi - lo) : 0.5;
 }
+
 /** Prefer the official one-year rank, including zero; never treat a stale snapshot as current. */
 export function selecionarIvRank(ativo: { iv_rank_1y?: number | null; iv_atualizado_em?: string | null } | null, historico: number | null, agora = Date.now()) {
   const rank = ativo?.iv_rank_1y;
   const time = ativo?.iv_atualizado_em ? Date.parse(ativo.iv_atualizado_em) : NaN;
   if (typeof rank === "number" && Number.isFinite(rank) && rank >= 0 && rank <= 1 && Number.isFinite(time) && time <= agora && agora - time < 3 * 86400000) return { rank, fonte: "oplab" as const };
   return { rank: historico, fonte: "historico" as const };
+}
+
+/** IV Rank e IV Percentil (0..1) dos últimos 252 pregões. Null com menos de MIN_DIAS_IV pregões: o método não opera às cegas. */
+export function ivMetricas(rows: { data_coleta: string; iv: number | null; delta: number | null }[]): { rank: number; percentil: number; dias: number } | null {
+  const serie = serieIvDiaria(rows);
+  if (serie.length < MIN_DIAS_IV) return null;
+  const vals = serie.slice(-252).map(([, v]) => v);
+  const atual = vals[vals.length - 1]!;
+  const lo = Math.min(...vals), hi = Math.max(...vals);
+  return { rank: hi > lo ? (atual - lo) / (hi - lo) : 0.5, percentil: vals.filter(v => v < atual).length / vals.length, dias: vals.length };
 }
 function mediana(v: number[]): number {
   const s = [...v].sort((a, b) => a - b);

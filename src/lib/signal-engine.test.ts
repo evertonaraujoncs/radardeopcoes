@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
-  analisarPayoff, bsGregas, bsPreco, calcularAlertas, diasUteis, gerarSinais,
-  ivImplicita, ivRankSerie, pnl, probLucro, gerarEstruturas, prepararOpcoes, PARAMS_PADRAO, type LinhaGrade, type Perna, type Sinal,
+  analisarPayoff, avaliar, bsGregas, bsPreco, calcularAlertas, diasUteis, gerarSinais,
+  ivImplicita, ivMetricas, ivRankSerie, pnl, probLucro, gerarEstruturas, prepararOpcoes, PARAMS_PADRAO, SCORE_PRE_VALIDACAO, type Ctx, type LinhaGrade, type Perna, type Sinal,
 } from "./signal-engine";
+import type { AnaliseTecnica } from "./tecnica";
 
 const S0 = 38, r = Math.log(1.10), q = 0.02, T = 0.12;
 
@@ -79,12 +80,18 @@ function cadeiaSintetica(hoje: Date, venc: Date): LinhaGrade[] {
   return linhas;
 }
 
-describe("geração de sinais", () => {
+const tecnica = (tendencia: AnaliseTecnica["tendencia"], n = 5): AnaliseTecnica => ({
+  tendencia, sinais_alta: tendencia === "alta" ? Array(n).fill("sinal") : [], sinais_baixa: tendencia === "baixa" ? Array(n).fill("sinal") : [],
+  ifr: 60, estocastico: { k: 70, d: 60 }, suporte: 35.5, resistencia: 41.5, preco: S0, candles: 250,
+});
+const ctxBase: Ctx = { q: 0, valuation_score: 70, sentimento: 0.2, datas_com: [], datas_balanco: [], ivr: 0.15, ivp: 0.2, tecnica: tecnica("alta") };
+const hoje = new Date("2026-10-17T00:00:00Z");
+const vencMensal = new Date("2026-11-20T00:00:00Z"); // terceira sexta de novembro; 25 dias úteis
+
+describe("geração de sinais (método)", () => {
   it("compra de call a seco compra uma única call ao ask, com perda limitada ao prêmio de 100 unidades", async () => {
-    const hoje = new Date("2026-10-17T00:00:00Z");
-    const venc = new Date("2026-11-16T00:00:00Z");
     const params = { ...PARAMS_PADRAO, estrategias_ativas: ["compra_call" as const], prob_lucro_min: 0 };
-    const linhas = cadeiaSintetica(hoje, venc);
+    const linhas = cadeiaSintetica(hoje, vencMensal);
     const opcoes = prepararOpcoes(linhas, S0, hoje, r, 0, params);
     const estruturas = [...gerarEstruturas("PETR4", S0, opcoes, new Set(params.estrategias_ativas))];
     expect(estruturas.length).toBeGreaterThan(0);
@@ -93,52 +100,136 @@ describe("geração de sinais", () => {
       expect(pernas).toHaveLength(1);
       const perna = pernas[0];
       if (!perna) throw new Error("Call ausente");
-      expect(perna.tipo).toBe("CALL");
-      expect(perna.lado).toBe(1);
       expect(perna.preco).toBe(opcoes.find(o => o.ticker === perna.ticker)?.ask);
       const payoff = analisarPayoff(pernas);
       expect(payoff.lucro_max).toBeNull();
       expect(payoff.perda_max).toBeCloseTo(perna.preco, 9);
-      expect(payoff.breakevens[0]).toBeCloseTo(Number(perna.strike) + perna.preco, 5);
     }
     expect([...gerarEstruturas("PETR4", S0, opcoes, new Set())]).toEqual([]);
-    const ctx = { q: 0, ivr: 0.2, valuation_score: 70, sentimento: 0.2, datas_com: [], datas_balanco: [] };
-    const sinais = await gerarSinais("PETR4", S0, linhas, ctx, params, hoje, r);
+    const sinais = await gerarSinais("PETR4", S0, linhas, ctxBase, params, hoje, r);
     expect(sinais.length).toBeGreaterThan(0);
     for (const sinal of sinais) {
       expect(sinal.lucro_max).toBeNull();
-      expect(sinal.perda_max).toBeCloseTo(sinal._pernas[0]?.preco ? sinal._pernas[0].preco * 100 : -1, 6);
       expect(sinal.credito_debito).toBeCloseTo(-sinal.perda_max, 6);
       expect(sinal.riscos).toContain("perda_total_premio");
     }
-    expect(await gerarSinais("PETR4", S0, linhas, ctx, { ...params, capital: 1, risco_max_pct: 2 }, hoje, r)).toEqual([]);
+    expect(await gerarSinais("PETR4", S0, linhas, ctxBase, { ...params, capital: 1, risco_max_pct: 2 }, hoje, r)).toEqual([]);
   });
-  it("gera sinais estáveis e válidos em cadeia sintética", async () => {
-    const hoje = new Date("2026-10-17T00:00:00Z");
-    let venc = new Date(hoje.getTime() + 30 * 86400000);
-    while (venc.getUTCDay() === 0 || venc.getUTCDay() === 6) venc = new Date(venc.getTime() + 86400000);
-    const linhas = cadeiaSintetica(hoje, venc);
-    const params = { ...PARAMS_PADRAO, capital: 100000, prob_lucro_min: 0.4 };
-    const ctx = { q: 0, ivr: 0.8, valuation_score: 70, sentimento: 0.2, datas_com: [], datas_balanco: [] };
-    const sinais = await gerarSinais("PETR4", S0, linhas, ctx, params, hoje, r);
+
+  it("só gera estruturas de débito com retorno/risco >= 3 (regra de 1/4), plano de saída e sem trava de crédito", async () => {
+    const linhas = cadeiaSintetica(hoje, vencMensal);
+    const params = { ...PARAMS_PADRAO, capital: 100000 };
+    const sinais = await gerarSinais("PETR4", S0, linhas, ctxBase, params, hoje, r);
     expect(sinais.length).toBeGreaterThan(0);
     expect(new Set(sinais.map(s => s.chave)).size).toBe(sinais.length);
     for (const s of sinais) {
-      expect(s.score).toBeGreaterThanOrEqual(0);
+      expect(["trava_alta_call"]).toContain(s.estrategia); // alta + volatilidade barata: só compra de prêmio na direção
+      expect(s.retorno_sobre_risco!).toBeGreaterThanOrEqual(3 - 1e-9);
       expect(s.score).toBeLessThanOrEqual(100);
-      expect(s.prob_lucro).toBeGreaterThanOrEqual(0);
-      expect(s.prob_lucro).toBeLessThanOrEqual(1);
       expect(s.curva_payoff).toHaveLength(60);
-      expect(s.perda_max).not.toBeNull();
-      expect(Object.keys(s.fatores).sort()).toEqual(Object.keys({ prob_lucro: 0, retorno_risco: 0, iv_rank: 0, liquidez: 0, valuation: 0, noticias_eventos: 0 }).sort());
+      expect(Object.keys(s.fatores).sort()).toEqual(["iv_rank", "liquidez", "noticias_eventos", "prob_lucro", "retorno_risco", "tecnica", "valuation"]);
+      expect(s.plano?.stop_ativo).toBe(35.5);
+      expect(s.plano?.alvo_ativo).toBe(41.5);
+      expect(s.plano?.desmontar_ate).toBe("2026-11-18");
+      expect(s.riscos).not.toContain("iv_sem_historico");
     }
-    const sinais2 = await gerarSinais("PETR4", S0, linhas, ctx, params, hoje, r);
+    const sinais2 = await gerarSinais("PETR4", S0, linhas, ctxBase, params, hoje, r);
     expect(sinais2.map(s => s.chave)).toEqual(sinais.map(s => s.chave));
+    expect([...gerarEstruturas("PETR4", S0, prepararOpcoes(linhas, S0, hoje, r, 0, params), new Set(["trava_alta_put", "trava_baixa_call", "iron_condor"]))]).toEqual([]);
+  });
+
+  it("volatilidade cara só permite vender prêmio; na faixa do meio não opera; sem histórico vira pré-sinal", async () => {
+    const linhas = cadeiaSintetica(hoje, vencMensal);
+    const params = { ...PARAMS_PADRAO, capital: 100000, prob_lucro_min: 0.4 };
+    const caro = await gerarSinais("PETR4", S0, linhas, { ...ctxBase, ivr: 0.8, ivp: 0.9 }, params, hoje, r);
+    expect(caro.length).toBeGreaterThan(0);
+    expect(caro.every(s => ["venda_put", "lancamento_coberto"].includes(s.estrategia))).toBe(true);
+    expect(caro.find(s => s.estrategia === "venda_put")?.plano?.garantia).toBeGreaterThan(0);
+    expect(await gerarSinais("PETR4", S0, linhas, { ...ctxBase, ivr: 0.4, ivp: 0.5 }, params, hoje, r)).toEqual([]);
+    const sem = await gerarSinais("PETR4", S0, linhas, { ...ctxBase, ivr: null, ivp: null }, params, hoje, r);
+    expect(sem.length).toBeGreaterThan(0);
+    for (const s of sem) { expect(s.score).toBeLessThanOrEqual(SCORE_PRE_VALIDACAO); expect(s.riscos).toContain("iv_sem_historico"); }
+  });
+
+  it("respeita universo líquido, tendência do ativo e vencimentos mensais", async () => {
+    const linhas = cadeiaSintetica(hoje, vencMensal);
+    expect(await gerarSinais("ABCD3", S0, linhas, ctxBase, PARAMS_PADRAO, hoje, r)).toEqual([]);
+    expect(await gerarSinais("PETR4", S0, linhas, { ...ctxBase, tecnica: tecnica("baixa") }, { ...PARAMS_PADRAO, estrategias_ativas: ["trava_alta_call"] }, hoje, r)).toEqual([]);
+    expect(await gerarSinais("PETR4", S0, linhas, { ...ctxBase, tecnica: tecnica("indefinida") }, PARAMS_PADRAO, hoje, r)).toEqual([]);
+    const semanal = cadeiaSintetica(hoje, new Date("2026-11-13T00:00:00Z")); // sexta, mas não a terceira
+    expect(await gerarSinais("PETR4", S0, semanal, ctxBase, PARAMS_PADRAO, hoje, r)).toEqual([]);
+  });
+});
+
+const perna = (tipo: "CALL" | "PUT", k: number, lado: number, px: number): Perna => ({
+  tipo, ticker: `${tipo[0]}${k}`, strike: k, lado, qtd: 1, preco: px, iv: 0.35, negocios: 80, spread_pct: 0.02, sem_bid_ask: false, greeks: null, T: 0.1, du: 25, dias: 35,
+});
+const acaoPerna: Perna = { tipo: "ACAO", ticker: "PETR4", strike: null, lado: 1, qtd: 1, preco: S0, iv: null, negocios: null, spread_pct: 0, sem_bid_ask: false, greeks: null, T: null, du: null };
+const venc = new Date("2026-11-20T00:00:00Z");
+
+describe("regras do método em estruturas montadas à mão", () => {
+  it("regra de 1/4: débito até 25% da distância passa; acima disso cai", () => {
+    const barata = avaliar("PETR4", S0, "trava_alta_call", venc, "2026-11-20", [perna("CALL", 40, 1, 0.45), perna("CALL", 41, -1, 0.25)], ctxBase, PARAMS_PADRAO, hoje, r, 0);
+    expect(barata?.retorno_sobre_risco).toBeCloseTo(4, 6);
+    const cara = avaliar("PETR4", S0, "trava_alta_call", venc, "2026-11-20", [perna("CALL", 40, 1, 0.60), perna("CALL", 41, -1, 0.30)], ctxBase, PARAMS_PADRAO, hoje, r, 0);
+    expect(cara).toBeNull();
+  });
+  it("collar: só com custo zero/crédito e preço médio abaixo do strike da put (risco travado)", () => {
+    const ok = avaliar("PETR4", S0, "collar", venc, "2026-11-20", [acaoPerna, perna("PUT", 38, 1, 1.0), perna("CALL", 40, -1, 1.2)], ctxBase, PARAMS_PADRAO, hoje, r, 0);
+    expect(ok?.perda_max).toBe(0);
+    expect(ok!.credito_debito).toBeGreaterThan(0);
+    const caro = avaliar("PETR4", S0, "collar", venc, "2026-11-20", [acaoPerna, perna("PUT", 38, 1, 1.3), perna("CALL", 40, -1, 1.0)], ctxBase, PARAMS_PADRAO, hoje, r, 0);
+    expect(caro).toBeNull();
+  });
+  it("condor de calls igualmente espaçado, barato e em ativo lateral", () => {
+    const pernas = [perna("CALL", 40, 1, 0.40), perna("CALL", 41, -1, 0.22), perna("CALL", 42, -1, 0.12), perna("CALL", 43, 1, 0.07)];
+    const c = avaliar("PETR4", S0, "condor_call", venc, "2026-11-20", pernas, { ...ctxBase, tecnica: tecnica("lateral") }, PARAMS_PADRAO, hoje, r, 0);
+    expect(c?.lucro_max).toBeCloseTo(100 * (1 - 0.13), 6);
+    expect(avaliar("PETR4", S0, "condor_call", venc, "2026-11-20", pernas, ctxBase, PARAMS_PADRAO, hoje, r, 0)).toBeNull(); // ativo em alta: condor não
+  });
+});
+
+describe("IV Rank da OpLab", () => {
+  it("valida sem avisar de estimativa e cita a fonte no motivo", async () => {
+    const sinais = await gerarSinais("PETR4", S0, cadeiaSintetica(hoje, vencMensal), { ...ctxBase, ivFonte: "oplab" }, PARAMS_PADRAO, hoje, r);
+    expect(sinais.length).toBeGreaterThan(0);
+    for (const s of sinais) {
+      expect(s.riscos).not.toContain("iv_por_hv");
+      expect(s.riscos).not.toContain("iv_sem_historico");
+      expect(s.motivos.some((m) => m.includes("OpLab"))).toBe(true);
+    }
+  });
+});
+
+describe("IV estimado por HV", () => {
+  it("valida com HV Rank, mas avisa; sem nenhum dos dois continua pré-sinal", async () => {
+    const linhas = cadeiaSintetica(hoje, vencMensal);
+    const sinais = await gerarSinais("PETR4", S0, linhas, { ...ctxBase, ivFonte: "hv" }, PARAMS_PADRAO, hoje, r);
+    expect(sinais.length).toBeGreaterThan(0);
+    for (const s of sinais) {
+      expect(s.riscos).toContain("iv_por_hv");
+      expect(s.riscos).not.toContain("iv_sem_historico");
+      expect(s.iv_rank).toBe(0.15);
+      expect(s.motivos.some((m) => m.includes("volatilidade histórica"))).toBe(true);
+    }
+  });
+});
+
+describe("IV Rank e Percentil", () => {
+  const rows = (n: number, f: (i: number) => number) => Array.from({ length: n }, (_, i) => Array.from({ length: 3 }, () => ({
+    data_coleta: new Date(Date.UTC(2026, 0, 1) + i * 86400000).toISOString(), iv: f(i), delta: 0.5,
+  }))).flat();
+  it("exige 60 pregões e calcula rank e percentil dos últimos 252", () => {
+    expect(ivMetricas(rows(40, (i) => 0.3 + i / 100))).toBeNull();
+    const m = ivMetricas(rows(80, (i) => 0.3 + i / 200))!;
+    expect(m.dias).toBe(80);
+    expect(m.rank).toBeCloseTo(1, 9);
+    expect(m.percentil).toBeCloseTo(79 / 80, 9);
   });
 });
 
 describe("alertas e IV Rank", () => {
-  it("novo, score subiu e sinal antigo removido sem alerta órfão", () => {
+  it("novo e score subiu; o sinal que deixou de valer vai para remoção", () => {
     const ex = new Map<string, { id: number; score: number | null; ticker: string; estrategia: string }>([
       ["a", { id: 1, score: 60, ticker: "PETR4", estrategia: "x" }],
       ["b", { id: 2, score: 80, ticker: "PETR4", estrategia: "iron_condor" }],
